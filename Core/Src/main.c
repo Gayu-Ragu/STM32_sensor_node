@@ -18,8 +18,9 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "stdio.h"
+#include <stdio.h>
 #include <string.h>
+#include <math.h>
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -32,7 +33,13 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define ADC_MAX_COUNTS 4095U
+#define VREF_MV 3300U
+#define R_FIXED_OHM 10000U
+#define ADC_AVG_SAMPLES 20U
+#define NTC_R0_OHM 10000.0f
+#define NTC_T0_KELVIN 298.15f
+#define NTC_BETA 3950.0f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -41,6 +48,8 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
@@ -51,14 +60,13 @@ UART_HandleTypeDef huart2;
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-int main(void)
-{
 	/*int _write(int file, char *ptr, int len)
 		{
 		  HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
@@ -76,13 +84,70 @@ int main(void)
 	 HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
 
  }
+ uint16_t Read_ADC_Raw(void)
+ {
+     uint16_t adc_value = 0;
+
+     HAL_ADC_Start(&hadc1);
+
+     if (HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK)
+     {
+         adc_value = HAL_ADC_GetValue(&hadc1);
+     }
+
+     HAL_ADC_Stop(&hadc1);
+
+     return adc_value;
+ }
+ uint16_t Read_ADC_Average(void)
+ {
+	 uint32_t sum =0;
+	 for (uint8_t i = 0; i < ADC_AVG_SAMPLES; i++)
+	 {
+		 sum += Read_ADC_Average();
+		 HAL_Delay(5);
+	 }
+	 return ((uint16_t)(sum / ADC_AVG_SAMPLES));
+ }
+
+ uint32_t ADC_To_mV(uint16_t raw)
+ {
+     return ((uint32_t)raw * 3300U) / 4095U;
+ }
+
+ uint32_t NTC_Resistance_Ohm(uint32_t voltage_mv)
+ {
+	if (voltage_mv >= VREF_MV)
+	{
+		return 0;
+	}
+
+	return (R_FIXED_OHM * voltage_mv) / (VREF_MV - voltage_mv);
+ }
+ float NTC_Temperature_C(uint32_t ntc_resistance)
+ {
+	 if (ntc_resistance == 0)
+		 return -273.15f;
+
+	 float resistance = (float)ntc_resistance;
+
+	 float temp_kelvin = 1.0f / ((1.0f / NTC_T0_KELVIN) + (1.0f / NTC_BETA) * logf(resistance / NTC_R0_OHM));
+
+	 return temp_kelvin - 273.15f;
+ }
 
 /* USER CODE END 0 */
+
 /**
   * @brief  The application entry point.
   * @retval int
   */
+int main(void)
+{
 
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -103,30 +168,39 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_USART2_UART_Init();
-
-
+  MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
-    _print("[BOOT] STM32 industrial node");
+   // _print("[BOOT] STM32 industrial node");
   	_print("\r\n[BOOT] STM32 Industrial Sensor Node\r\n");
   	_print("[BOOT] Board: NUCLEO-F446RE\r\n");
-  	_print("[BOOT] Firmware: v0.1.0\r\n");
+  	_print("[BOOT] Firmware: v0.2.0\r\n");
   	_print("[OK] GPIO ready\r\n");
   	_print("[OK] UART ready\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    /* USER CODE END WHILE */
-    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-    //char msg[]= "UART direct test";
-    //HAL_UART_Transmit(&huart2, (uint8_t*)msg, sizeof(msg)-1, HAL_MAX_DELAY);
-    _print("[RUN] Heartbeat\r\n");
-    HAL_Delay(5000);
-    /* USER CODE BEGIN 3 */
-  }
+  	while (1)
+  	{
+  	    uint16_t adc_raw = Read_ADC_Raw();
+  	    uint32_t voltage_mv = ADC_To_mV(adc_raw);
+  	    uint32_t ntc_resistance = NTC_Resistance_Ohm(voltage_mv);
+
+  	  char msg[120];
+
+  	  snprintf(msg, sizeof(msg), "ADC Avg: %u | Voltage: %lu.%03lu V | R_NTC: %lu ohm | Temp: %.1f C \r\n",
+  	           adc_raw,
+  	           (unsigned long)(voltage_mv / 1000),
+  	           (unsigned long)(voltage_mv % 1000),
+			   (unsigned long)ntc_resistance,
+			   NTC_Temperature_C(ntc_resistance));
+
+  	  _print(msg);
+
+  	    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+  	    HAL_Delay(5000);
+  	}
   /* USER CODE END 3 */
 }
 
@@ -175,6 +249,58 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_0;
+  sConfig.Rank = 1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
