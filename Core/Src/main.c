@@ -19,8 +19,9 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include <stdio.h>
-#include <string.h>
 #include <math.h>
+#include <string.h>
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -40,6 +41,10 @@
 #define NTC_R0_OHM 10000.0f
 #define NTC_T0_KELVIN 298.15f
 #define NTC_BETA 3950.0f
+#define MPU6050_ADDR (0x68 << 1)
+#define MPU6050_REG_WHO_AM_I 0x75
+#define MPU6050_REG_PWR_MGMT_1 0x6B
+#define MPU6050_REG_ACCEL_XOUT_H 0x3B
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -49,6 +54,8 @@
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
+
+I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef huart2;
 
@@ -61,6 +68,7 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -104,7 +112,7 @@ static void MX_ADC1_Init(void);
 	 uint32_t sum =0;
 	 for (uint8_t i = 0; i < ADC_AVG_SAMPLES; i++)
 	 {
-		 sum += Read_ADC_Average();
+		 sum += Read_ADC_Raw();
 		 HAL_Delay(5);
 	 }
 	 return ((uint16_t)(sum / ADC_AVG_SAMPLES));
@@ -136,6 +144,61 @@ static void MX_ADC1_Init(void);
 	 return temp_kelvin - 273.15f;
  }
 
+ HAL_StatusTypeDef MPU6050_Check(void)
+ {
+     return HAL_I2C_IsDeviceReady(&hi2c1, MPU6050_ADDR, 3, 100);
+ }
+
+ uint8_t MPU6050_Read_WhoAmI(void)
+ {
+     uint8_t who_am_i = 0;
+
+     HAL_I2C_Mem_Read(&hi2c1,
+                      MPU6050_ADDR,
+                      MPU6050_REG_WHO_AM_I,
+                      I2C_MEMADD_SIZE_8BIT,
+                      &who_am_i,
+                      1,
+                      100);
+
+     return who_am_i;
+ }
+
+ HAL_StatusTypeDef MPU6050_Wake(void)
+ {
+     uint8_t data = 0x00;
+
+     return HAL_I2C_Mem_Write(&hi2c1,
+                              MPU6050_ADDR,
+                              MPU6050_REG_PWR_MGMT_1,
+                              I2C_MEMADD_SIZE_8BIT,
+                              &data,
+                              1,
+                              100);
+ }
+ HAL_StatusTypeDef MPU6050_Read_Accel_Raw(int16_t *ax, int16_t *ay, int16_t *az)
+ {
+     uint8_t data[6];
+
+     HAL_StatusTypeDef status = HAL_I2C_Mem_Read(&hi2c1,
+                                                 MPU6050_ADDR,
+                                                 MPU6050_REG_ACCEL_XOUT_H,
+                                                 I2C_MEMADD_SIZE_8BIT,
+                                                 data,
+                                                 6,
+                                                 100);
+
+     if (status != HAL_OK)
+     {
+         return status;
+     }
+
+     *ax = (int16_t)((data[0] << 8) | data[1]);
+     *ay = (int16_t)((data[2] << 8) | data[3]);
+     *az = (int16_t)((data[4] << 8) | data[5]);
+
+     return HAL_OK;
+ }
 /* USER CODE END 0 */
 
 /**
@@ -169,40 +232,94 @@ int main(void)
   MX_GPIO_Init();
   MX_USART2_UART_Init();
   MX_ADC1_Init();
+  MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
    // _print("[BOOT] STM32 industrial node");
-  	_print("\r\n[BOOT] STM32 Industrial Sensor Node\r\n");
+  	/* _print("\r\n[BOOT] STM32 Industrial Sensor Node\r\n");
   	_print("[BOOT] Board: NUCLEO-F446RE\r\n");
   	_print("[BOOT] Firmware: v0.2.0\r\n");
   	_print("[OK] GPIO ready\r\n");
-  	_print("[OK] UART ready\r\n");
+  	_print("[OK] UART ready\r\n"); */
+  _print("[BOOT] Checking MPU6050...\r\n");
+
+ if (MPU6050_Check() == HAL_OK)
+  {
+      _print("[OK] MPU6050 responding on I2C\r\n");
+
+      uint8_t who = MPU6050_Read_WhoAmI();
+
+      char msg[80];
+      snprintf(msg, sizeof(msg), "[MPU6050] WHO_AM_I: 0x%02X\r\n", who);
+      _print(msg);
+
+      if (who == 0x68)
+      {
+          _print("[OK] MPU6050 WHO_AM_I correct\r\n");
+      }
+      else
+      {
+          _print("[WARN] MPU6050 WHO_AM_I unexpected\r\n");
+      }
+
+      if (MPU6050_Wake() == HAL_OK)
+      {
+          _print("[OK] MPU6050 awake\r\n");
+      }
+      else
+      {
+          _print("[ERR] MPU6050 wake failed\r\n");
+      }
+  }
+  else
+  {
+      _print("[ERR] MPU6050 not responding\r\n");
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  	while (1)
-  	{
-  	    uint16_t adc_raw = Read_ADC_Raw();
-  	    uint32_t voltage_mv = ADC_To_mV(adc_raw);
-  	    uint32_t ntc_resistance = NTC_Resistance_Ohm(voltage_mv);
+    /* USER CODE END WHILE */
+ while (1)
+ {
+     uint16_t adc_avg = Read_ADC_Average();
+     uint32_t voltage_mv = ADC_To_mV(adc_avg);
+     uint32_t ntc_resistance = NTC_Resistance_Ohm(voltage_mv);
+     float temperature_c = NTC_Temperature_C(ntc_resistance);
 
-  	  char msg[120];
+     int16_t ax = 0;
+     int16_t ay = 0;
+     int16_t az = 0;
 
-  	  snprintf(msg, sizeof(msg), "ADC Avg: %u | Voltage: %lu.%03lu V | R_NTC: %lu ohm | Temp: %.1f C \r\n",
-  	           adc_raw,
-  	           (unsigned long)(voltage_mv / 1000),
-  	           (unsigned long)(voltage_mv % 1000),
-			   (unsigned long)ntc_resistance,
-			   NTC_Temperature_C(ntc_resistance));
+     char msg[220];
 
-  	  _print(msg);
+     if (MPU6050_Read_Accel_Raw(&ax, &ay, &az) == HAL_OK)
+     {
+         snprintf(msg, sizeof(msg),
+                  "Temp: %.1f C | ADC: %u | AX: %d | AY: %d | AZ: %d\r\n",
+                  temperature_c,
+                  adc_avg,
+                  ax,
+                  ay,
+                  az);
+     }
+     else
+     {
+         snprintf(msg, sizeof(msg),
+                  "Temp: %.1f C | ADC: %u | MPU6050 read error\r\n",
+                  temperature_c,
+                  adc_avg);
+     }
 
-  	    HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-  	    HAL_Delay(5000);
-  	}
+     _print(msg);
+
+     HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+     HAL_Delay(500);
+ }
+    /* USER CODE BEGIN 3 */
+  }
   /* USER CODE END 3 */
-}
+
 
 /**
   * @brief System Clock Configuration
@@ -292,7 +409,7 @@ static void MX_ADC1_Init(void)
   */
   sConfig.Channel = ADC_CHANNEL_0;
   sConfig.Rank = 1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -300,6 +417,40 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
 
 }
 
