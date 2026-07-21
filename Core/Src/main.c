@@ -45,6 +45,7 @@
 #define MPU6050_REG_WHO_AM_I 0x75
 #define MPU6050_REG_PWR_MGMT_1 0x6B
 #define MPU6050_REG_ACCEL_XOUT_H 0x3B
+#define MPU6050_ACCEL_SENS_2G 16384.0f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -199,6 +200,17 @@ static void MX_I2C1_Init(void);
 
      return HAL_OK;
  }
+ float Accel_Raw_To_g(int16_t raw)
+ {
+     return ((float)raw) / MPU6050_ACCEL_SENS_2G;
+ }
+
+ float Calculate_Vibration_Metric(float ax_g, float ay_g, float az_g)
+ {
+     float magnitude = sqrtf((ax_g * ax_g) + (ay_g * ay_g) + (az_g * az_g));
+
+     return fabsf(magnitude - 1.0f);
+ }
 /* USER CODE END 0 */
 
 /**
@@ -287,21 +299,28 @@ int main(void)
      uint32_t ntc_resistance = NTC_Resistance_Ohm(voltage_mv);
      float temperature_c = NTC_Temperature_C(ntc_resistance);
 
-     int16_t ax = 0;
-     int16_t ay = 0;
-     int16_t az = 0;
+     int16_t ax_raw = 0;
+     int16_t ay_raw = 0;
+     int16_t az_raw = 0;
 
-     char msg[220];
+     char msg[250];
 
-     if (MPU6050_Read_Accel_Raw(&ax, &ay, &az) == HAL_OK)
+     if (MPU6050_Read_Accel_Raw(&ax_raw, &ay_raw, &az_raw) == HAL_OK)
      {
+         float ax_g = Accel_Raw_To_g(ax_raw);
+         float ay_g = Accel_Raw_To_g(ay_raw);
+         float az_g = Accel_Raw_To_g(az_raw);
+
+         float vibration = Calculate_Vibration_Metric(ax_g, ay_g, az_g);
+
          snprintf(msg, sizeof(msg),
-                  "Temp: %.1f C | ADC: %u | AX: %d | AY: %d | AZ: %d\r\n",
+                  "Temp: %.1f C | ADC: %u | AX: %.2f g | AY: %.2f g | AZ: %.2f g | Vib: %.3f\r\n",
                   temperature_c,
                   adc_avg,
-                  ax,
-                  ay,
-                  az);
+                  ax_g,
+                  ay_g,
+                  az_g,
+                  vibration);
      }
      else
      {
