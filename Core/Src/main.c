@@ -29,7 +29,20 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum
+{
+    SYSTEM_NORMAL = 0,
+    SYSTEM_WARNING,
+    SYSTEM_FAULT
+} SystemState_t;
 
+typedef enum
+{
+    FAULT_NONE = 0,
+    FAULT_TEMPERATURE_HIGH,
+    FAULT_VIBRATION_HIGH,
+    FAULT_MPU6050_ERROR
+} FaultCode_t;
 
 typedef struct
 {
@@ -52,7 +65,12 @@ typedef struct
 
     uint8_t mpu_ok;
 
+    SystemState_t system_state;
+    FaultCode_t fault_code;
+
 } SensorData_t;
+
+
 
 
 /* USER CODE END PTD */
@@ -71,6 +89,10 @@ typedef struct
 #define MPU6050_REG_PWR_MGMT_1 0x6B
 #define MPU6050_REG_ACCEL_XOUT_H 0x3B
 #define MPU6050_ACCEL_SENS_2G 16384.0f
+#define TEMP_WARNING_LIMIT_C       28.0f
+#define TEMP_FAULT_LIMIT_C         35.0f
+#define VIB_WARNING_LIMIT          0.10f
+#define VIB_FAULT_LIMIT            0.25f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -119,8 +141,13 @@ osMutexId_t sensorDataMutexHandle;
 
 SensorData_t latestSensorData;
 
+
 uint8_t latestSensorDataValid = 0;
 uint8_t mpu6050Ready = 0;
+volatile uint8_t clearFaultRequest = 0;
+
+uint8_t faultLatched = 0;
+FaultCode_t latchedFaultCode = FAULT_NONE;
 
 /* USER CODE END PV */
 
@@ -296,6 +323,45 @@ int __io_putchar(int ch)
      float magnitude = sqrtf((ax_g * ax_g) + (ay_g * ay_g) + (az_g * az_g));
 
      return fabsf(magnitude - 1.0f);
+ }
+
+ const char *SystemState_ToString(SystemState_t state)
+ {
+     switch (state)
+     {
+         case SYSTEM_NORMAL:
+             return "NORMAL";
+
+         case SYSTEM_WARNING:
+             return "WARNING";
+
+         case SYSTEM_FAULT:
+             return "FAULT";
+
+         default:
+             return "UNKNOWN";
+     }
+ }
+
+ const char *FaultCode_ToString(FaultCode_t fault)
+ {
+     switch (fault)
+     {
+         case FAULT_NONE:
+             return "NONE";
+
+         case FAULT_TEMPERATURE_HIGH:
+             return "TEMP_HIGH";
+
+         case FAULT_VIBRATION_HIGH:
+             return "VIBRATION_HIGH";
+
+         case FAULT_MPU6050_ERROR:
+             return "MPU6050_ERROR";
+
+         default:
+             return "UNKNOWN";
+     }
  }
 /* USER CODE END 0 */
 
@@ -669,13 +735,90 @@ static void MX_GPIO_Init(void)
 /* USER CODE END Header_StartDefaultTask */
 void StartDefaultTask(void *argument)
 {
-  /* USER CODE BEGIN 5 */
-  /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1000);
-  }
-  /* USER CODE END 5 */
+    GPIO_PinState previousButtonState;
+    GPIO_PinState currentButtonState;
+
+    SystemState_t currentState = SYSTEM_NORMAL;
+
+    uint32_t lastLedChange = osKernelGetTickCount();
+    uint32_t ledInterval = 1000;
+
+    previousButtonState =
+            HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+
+    for (;;)
+    {
+        /*
+         * Read the latest system state.
+         * Use the mutex because ProcessingTask updates this structure.
+         */
+        if (osMutexAcquire(sensorDataMutexHandle, 0) == osOK)
+        {
+            if (latestSensorDataValid)
+            {
+                currentState = latestSensorData.system_state;
+            }
+
+            osMutexRelease(sensorDataMutexHandle);
+        }
+
+        /*
+         * Read the blue user button.
+         * The configured falling edge normally means the button is active LOW.
+         */
+        currentButtonState =
+                HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin);
+
+        if ((previousButtonState == GPIO_PIN_SET) &&
+            (currentButtonState == GPIO_PIN_RESET))
+        {
+            /* Simple debounce */
+            osDelay(30);
+
+            if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin)
+                    == GPIO_PIN_RESET)
+            {
+                clearFaultRequest = 1;
+            }
+        }
+
+        previousButtonState = currentButtonState;
+
+        /*
+         * LED state indication
+         */
+        if (currentState == SYSTEM_FAULT)
+        {
+            /* FAULT: solid LED */
+            HAL_GPIO_WritePin(
+                    GPIOA,
+                    GPIO_PIN_5,
+                    GPIO_PIN_SET
+            );
+        }
+        else
+        {
+            if (currentState == SYSTEM_WARNING)
+            {
+                /* WARNING: fast blink */
+                ledInterval = 250;
+            }
+            else
+            {
+                /* NORMAL: slow blink */
+                ledInterval = 1000;
+            }
+
+            if ((osKernelGetTickCount() - lastLedChange)
+                    >= ledInterval)
+            {
+                HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+                lastLedChange = osKernelGetTickCount();
+            }
+        }
+
+        osDelay(20);
+    }
 }
 
 /* USER CODE BEGIN Header_StartSensorTask */
@@ -696,10 +839,8 @@ void StartSensorTask(void *argument)
 
         sample.timestamp_ms = osKernelGetTickCount();
 
-        /* Read thermistor ADC */
         sample.adc_raw = Read_ADC_Average();
 
-        /* Read MPU6050 */
         if (mpu6050Ready)
         {
             if (MPU6050_Read_Accel_Raw(
@@ -719,7 +860,6 @@ void StartSensorTask(void *argument)
             sample.mpu_ok = 0;
         }
 
-        /* Send the sample to ProcessingTask */
         osMessageQueuePut(
                 sensorQueueHandle,
                 &sample,
@@ -790,6 +930,63 @@ void StartProcessingTask(void *argument)
                 sample.vibration_metric = 0.0f;
             }
 
+            /* Evaluate system state */
+            FaultCode_t activeFault = FAULT_NONE;
+
+            /* Check whether a critical condition currently exists */
+            if (!sample.mpu_ok)
+            {
+                activeFault = FAULT_MPU6050_ERROR;
+            }
+            else if (sample.temperature_c >= TEMP_FAULT_LIMIT_C)
+            {
+                activeFault = FAULT_TEMPERATURE_HIGH;
+            }
+            else if (sample.vibration_metric >= VIB_FAULT_LIMIT)
+            {
+                activeFault = FAULT_VIBRATION_HIGH;
+            }
+
+            /* Latch every critical fault */
+            if (activeFault != FAULT_NONE)
+            {
+                faultLatched = 1;
+                latchedFaultCode = activeFault;
+            }
+
+            /* Process a user clear request */
+            if (clearFaultRequest)
+            {
+                clearFaultRequest = 0;
+
+                /*
+                 * Clear only when the physical fault condition
+                 * has disappeared.
+                 */
+                if (activeFault == FAULT_NONE)
+                {
+                    faultLatched = 0;
+                    latchedFaultCode = FAULT_NONE;
+                }
+            }
+
+            /* Determine the reported system state */
+            if (faultLatched)
+            {
+                sample.system_state = SYSTEM_FAULT;
+                sample.fault_code = latchedFaultCode;
+            }
+            else if ((sample.temperature_c >= TEMP_WARNING_LIMIT_C) ||
+                     (sample.vibration_metric >= VIB_WARNING_LIMIT))
+            {
+                sample.system_state = SYSTEM_WARNING;
+                sample.fault_code = FAULT_NONE;
+            }
+            else
+            {
+                sample.system_state = SYSTEM_NORMAL;
+                sample.fault_code = FAULT_NONE;
+            }
             /* Protect the shared result */
             if (osMutexAcquire(
                     sensorDataMutexHandle,
@@ -812,8 +1009,8 @@ void StartProcessingTask(void *argument)
 */
 /* USER CODE END Header_StartCommsTask */
 void StartCommsTask(void *argument)
-{
-    char message[250];
+{   static SystemState_t previousState = SYSTEM_NORMAL;
+    char message[320];
     SensorData_t localData;
     uint8_t dataValid;
 
@@ -835,27 +1032,47 @@ void StartCommsTask(void *argument)
 
         if (dataValid)
         {
-            snprintf(
-                message,
-                sizeof(message),
+        	snprintf(
+        	    message,
+        	    sizeof(message),
 
-                "[DATA] Tick:%lu | ADC:%u | V:%lu mV | "
-                "Temp:%.2f C | "
-                "A:(%.3f, %.3f, %.3f) g | "
-                "Vibration:%.4f | MPU:%s\r\n",
+        	    "[DATA] Tick:%lu | State:%s | Fault:%s\r\n"
+        	    "       ADC:%u | V:%lu mV | Temp:%.2f C\r\n"
+        	    "       A:(%.3f, %.3f, %.3f) g | Vibration:%.4f | MPU:%s\r\n\r\n",
 
-                (unsigned long)localData.timestamp_ms,
-                (unsigned int)localData.adc_raw,
-                (unsigned long)localData.voltage_mv,
-                localData.temperature_c,
-                localData.accel_x_g,
-                localData.accel_y_g,
-                localData.accel_z_g,
-                localData.vibration_metric,
-                localData.mpu_ok ? "OK" : "ERROR"
-            );
+        	    (unsigned long)localData.timestamp_ms,
+        	    SystemState_ToString(localData.system_state),
+        	    FaultCode_ToString(localData.fault_code),
+
+        	    (unsigned int)localData.adc_raw,
+        	    (unsigned long)localData.voltage_mv,
+        	    localData.temperature_c,
+
+        	    localData.accel_x_g,
+        	    localData.accel_y_g,
+        	    localData.accel_z_g,
+        	    localData.vibration_metric,
+
+        	    localData.mpu_ok ? "OK" : "ERROR"
+        	);
 
             _print(message);
+            if ((previousState != SYSTEM_FAULT) &&
+                (localData.system_state == SYSTEM_FAULT))
+            {
+                _print(
+                    "[ALARM] Critical fault latched\r\n"
+                    "[ACTION] Remove the fault condition and press B1 to clear\r\n"
+                );
+            }
+
+            if ((previousState == SYSTEM_FAULT) &&
+                (localData.system_state != SYSTEM_FAULT))
+            {
+                _print("[OK] Latched fault cleared\r\n");
+            }
+
+            previousState = localData.system_state;
         }
         else
         {
