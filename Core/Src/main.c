@@ -18,10 +18,10 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 #include <stdio.h>
-#include <math.h>
 #include <string.h>
-
+#include <math.h>
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
@@ -29,6 +29,31 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+
+
+typedef struct
+{
+    uint32_t timestamp_ms;
+
+    uint16_t adc_raw;
+    uint32_t voltage_mv;
+    uint32_t ntc_resistance_ohm;
+    float temperature_c;
+
+    int16_t accel_x_raw;
+    int16_t accel_y_raw;
+    int16_t accel_z_raw;
+
+    float accel_x_g;
+    float accel_y_g;
+    float accel_z_g;
+
+    float vibration_metric;
+
+    uint8_t mpu_ok;
+
+} SensorData_t;
+
 
 /* USER CODE END PTD */
 
@@ -60,7 +85,42 @@ I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef huart2;
 
+/* Definitions for defaultTask */
+osThreadId_t defaultTaskHandle;
+const osThreadAttr_t defaultTask_attributes = {
+  .name = "defaultTask",
+  .stack_size = 128 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for SensorTask */
+osThreadId_t SensorTaskHandle;
+const osThreadAttr_t SensorTask_attributes = {
+  .name = "SensorTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+/* Definitions for ProcessingTask */
+osThreadId_t ProcessingTaskHandle;
+const osThreadAttr_t ProcessingTask_attributes = {
+  .name = "ProcessingTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
+};
+/* Definitions for CommsTask */
+osThreadId_t CommsTaskHandle;
+const osThreadAttr_t CommsTask_attributes = {
+  .name = "CommsTask",
+  .stack_size = 768 * 4,
+  .priority = (osPriority_t) osPriorityBelowNormal,
+};
 /* USER CODE BEGIN PV */
+osMessageQueueId_t sensorQueueHandle;
+osMutexId_t sensorDataMutexHandle;
+
+SensorData_t latestSensorData;
+
+uint8_t latestSensorDataValid = 0;
+uint8_t mpu6050Ready = 0;
 
 /* USER CODE END PV */
 
@@ -70,29 +130,38 @@ static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_I2C1_Init(void);
+void StartDefaultTask(void *argument);
+void StartSensorTask(void *argument);
+void StartProcessingTask(void *argument);
+void StartCommsTask(void *argument);
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-	/*int _write(int file, char *ptr, int len)
+int _write(int file, char *ptr, int len)
 		{
 		  HAL_UART_Transmit(&huart2, (uint8_t*)ptr, len, HAL_MAX_DELAY);
 		  return len;
-		}*/
+		}
 
 
-	/*int __io_putchar(int ch)
+int __io_putchar(int ch)
 	{
 	  HAL_UART_Transmit(&huart2, (uint8_t*)&ch, 1, HAL_MAX_DELAY);
 	  return ch;
-	}*/
+	}
+
+
  void _print(char *msg)
  {
 	 HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
 
  }
+
+
  uint16_t Read_ADC_Raw(void)
  {
      uint16_t adc_value = 0;
@@ -108,21 +177,27 @@ static void MX_I2C1_Init(void);
 
      return adc_value;
  }
+
+
  uint16_t Read_ADC_Average(void)
  {
 	 uint32_t sum =0;
 	 for (uint8_t i = 0; i < ADC_AVG_SAMPLES; i++)
 	 {
 		 sum += Read_ADC_Raw();
-		 HAL_Delay(5);
+		 osDelay(1);
 	 }
 	 return ((uint16_t)(sum / ADC_AVG_SAMPLES));
  }
+
+
 
  uint32_t ADC_To_mV(uint16_t raw)
  {
      return ((uint32_t)raw * 3300U) / 4095U;
  }
+
+
 
  uint32_t NTC_Resistance_Ohm(uint32_t voltage_mv)
  {
@@ -133,6 +208,8 @@ static void MX_I2C1_Init(void);
 
 	return (R_FIXED_OHM * voltage_mv) / (VREF_MV - voltage_mv);
  }
+
+
  float NTC_Temperature_C(uint32_t ntc_resistance)
  {
 	 if (ntc_resistance == 0)
@@ -145,10 +222,12 @@ static void MX_I2C1_Init(void);
 	 return temp_kelvin - 273.15f;
  }
 
+
  HAL_StatusTypeDef MPU6050_Check(void)
  {
      return HAL_I2C_IsDeviceReady(&hi2c1, MPU6050_ADDR, 3, 100);
  }
+
 
  uint8_t MPU6050_Read_WhoAmI(void)
  {
@@ -165,6 +244,7 @@ static void MX_I2C1_Init(void);
      return who_am_i;
  }
 
+
  HAL_StatusTypeDef MPU6050_Wake(void)
  {
      uint8_t data = 0x00;
@@ -177,6 +257,8 @@ static void MX_I2C1_Init(void);
                               1,
                               100);
  }
+
+
  HAL_StatusTypeDef MPU6050_Read_Accel_Raw(int16_t *ax, int16_t *ay, int16_t *az)
  {
      uint8_t data[6];
@@ -200,10 +282,14 @@ static void MX_I2C1_Init(void);
 
      return HAL_OK;
  }
+
+
  float Accel_Raw_To_g(int16_t raw)
  {
      return ((float)raw) / MPU6050_ACCEL_SENS_2G;
  }
+
+
 
  float Calculate_Vibration_Metric(float ax_g, float ay_g, float az_g)
  {
@@ -248,16 +334,17 @@ int main(void)
   /* USER CODE BEGIN 2 */
   setvbuf(stdout, NULL, _IONBF, 0);
    // _print("[BOOT] STM32 industrial node");
-  	/* _print("\r\n[BOOT] STM32 Industrial Sensor Node\r\n");
-  	_print("[BOOT] Board: NUCLEO-F446RE\r\n");
+  _print("\r\n[BOOT] STM32 Industrial Sensor Node\r\n");
+  _print("Initializing Sensors");
+  /*	_print("[BOOT] Board: NUCLEO-F446RE\r\n");
   	_print("[BOOT] Firmware: v0.2.0\r\n");
   	_print("[OK] GPIO ready\r\n");
-  	_print("[OK] UART ready\r\n"); */
-  _print("[BOOT] Checking MPU6050...\r\n");
+  	_print("[OK] UART ready\r\n");
+  	 _print("[BOOT] Checking MPU6050...\r\n");*/
 
  if (MPU6050_Check() == HAL_OK)
   {
-      _print("[OK] MPU6050 responding on I2C\r\n");
+      //_print("[OK] MPU6050 responding on I2C\r\n");
 
       uint8_t who = MPU6050_Read_WhoAmI();
 
@@ -265,76 +352,100 @@ int main(void)
       snprintf(msg, sizeof(msg), "[MPU6050] WHO_AM_I: 0x%02X\r\n", who);
       _print(msg);
 
-      if (who == 0x68)
+      if ((who == 0x68) && (MPU6050_Wake() == HAL_OK))
       {
+    	  mpu6050Ready = 1;
           _print("[OK] MPU6050 WHO_AM_I correct\r\n");
       }
       else
       {
+    	  mpu6050Ready = 0;
           _print("[WARN] MPU6050 WHO_AM_I unexpected\r\n");
       }
+  }
 
-      if (MPU6050_Wake() == HAL_OK)
-      {
-          _print("[OK] MPU6050 awake\r\n");
-      }
-      else
-      {
-          _print("[ERR] MPU6050 wake failed\r\n");
-      }
-  }
-  else
-  {
-      _print("[ERR] MPU6050 not responding\r\n");
-  }
+else
+{
+    mpu6050Ready = 0;
+    _print("[ERROR] MPU6050 not responding\r\n");
+}
+
+ _print("[BOOT] Starting FreeRTOS scheduler\r\n");
   /* USER CODE END 2 */
+
+  /* Init scheduler */
+  osKernelInitialize();
+
+  /* USER CODE BEGIN RTOS_MUTEX */
+
+
+  sensorDataMutexHandle = osMutexNew(NULL);
+
+  if (sensorDataMutexHandle == NULL)
+  {
+      _print("[ERROR] Sensor-data mutex creation failed\r\n");
+      Error_Handler();
+  }
+
+
+  /* USER CODE END RTOS_MUTEX */
+
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* add semaphores, ... */
+  /* USER CODE END RTOS_SEMAPHORES */
+
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* start timers, add new ones, ... */
+  /* USER CODE END RTOS_TIMERS */
+
+  /* USER CODE BEGIN RTOS_QUEUES */
+
+
+  sensorQueueHandle = osMessageQueueNew(
+          4,
+          sizeof(SensorData_t),
+          NULL
+  );
+
+  if (sensorQueueHandle == NULL)
+  {
+      _print("[ERROR] Sensor queue creation failed\r\n");
+      Error_Handler();
+  }
+
+
+  /* USER CODE END RTOS_QUEUES */
+
+  /* Create the thread(s) */
+  /* creation of defaultTask */
+  defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+
+  /* creation of SensorTask */
+  SensorTaskHandle = osThreadNew(StartSensorTask, NULL, &SensorTask_attributes);
+
+  /* creation of ProcessingTask */
+  ProcessingTaskHandle = osThreadNew(StartProcessingTask, NULL, &ProcessingTask_attributes);
+
+  /* creation of CommsTask */
+  CommsTaskHandle = osThreadNew(StartCommsTask, NULL, &CommsTask_attributes);
+
+  /* USER CODE BEGIN RTOS_THREADS */
+  /* add threads, ... */
+  /* USER CODE END RTOS_THREADS */
+
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* add events, ... */
+  /* USER CODE END RTOS_EVENTS */
+
+  /* Start scheduler */
+  osKernelStart();
+
+  /* We should never get here as control is now taken by the scheduler */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
     /* USER CODE END WHILE */
- while (1)
- {
-     uint16_t adc_avg = Read_ADC_Average();
-     uint32_t voltage_mv = ADC_To_mV(adc_avg);
-     uint32_t ntc_resistance = NTC_Resistance_Ohm(voltage_mv);
-     float temperature_c = NTC_Temperature_C(ntc_resistance);
 
-     int16_t ax_raw = 0;
-     int16_t ay_raw = 0;
-     int16_t az_raw = 0;
-
-     char msg[250];
-
-     if (MPU6050_Read_Accel_Raw(&ax_raw, &ay_raw, &az_raw) == HAL_OK)
-     {
-         float ax_g = Accel_Raw_To_g(ax_raw);
-         float ay_g = Accel_Raw_To_g(ay_raw);
-         float az_g = Accel_Raw_To_g(az_raw);
-
-         float vibration = Calculate_Vibration_Metric(ax_g, ay_g, az_g);
-
-         snprintf(msg, sizeof(msg),
-                  "Temp: %.1f C | ADC: %u | AX: %.2f g | AY: %.2f g | AZ: %.2f g | Vib: %.3f\r\n",
-                  temperature_c,
-                  adc_avg,
-                  ax_g,
-                  ay_g,
-                  az_g,
-                  vibration);
-     }
-     else
-     {
-         snprintf(msg, sizeof(msg),
-                  "Temp: %.1f C | ADC: %u | MPU6050 read error\r\n",
-                  temperature_c,
-                  adc_avg);
-     }
-
-     _print(msg);
-
-     HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
-     HAL_Delay(500);
- }
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -548,6 +659,235 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartDefaultTask */
+/**
+  * @brief  Function implementing the defaultTask thread.
+  * @param  argument: Not used
+  * @retval None
+  */
+/* USER CODE END Header_StartDefaultTask */
+void StartDefaultTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+  /* Infinite loop */
+  for(;;)
+  {
+    osDelay(1000);
+  }
+  /* USER CODE END 5 */
+}
+
+/* USER CODE BEGIN Header_StartSensorTask */
+/**
+* @brief Function implementing the SensorTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartSensorTask */
+void StartSensorTask(void *argument)
+{
+    SensorData_t sample;
+    uint32_t nextWakeTime = osKernelGetTickCount();
+
+    for (;;)
+    {
+        memset(&sample, 0, sizeof(sample));
+
+        sample.timestamp_ms = osKernelGetTickCount();
+
+        /* Read thermistor ADC */
+        sample.adc_raw = Read_ADC_Average();
+
+        /* Read MPU6050 */
+        if (mpu6050Ready)
+        {
+            if (MPU6050_Read_Accel_Raw(
+                    &sample.accel_x_raw,
+                    &sample.accel_y_raw,
+                    &sample.accel_z_raw) == HAL_OK)
+            {
+                sample.mpu_ok = 1;
+            }
+            else
+            {
+                sample.mpu_ok = 0;
+            }
+        }
+        else
+        {
+            sample.mpu_ok = 0;
+        }
+
+        /* Send the sample to ProcessingTask */
+        osMessageQueuePut(
+                sensorQueueHandle,
+                &sample,
+                0,
+                0
+        );
+
+        nextWakeTime += 100;
+        osDelayUntil(nextWakeTime);
+    }
+}
+
+/* USER CODE BEGIN Header_StartProcessingTask */
+/**
+* @brief Function implementing the ProcessingTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartProcessingTask */
+void StartProcessingTask(void *argument)
+{
+    SensorData_t sample;
+
+    for (;;)
+    {
+        if (osMessageQueueGet(
+                sensorQueueHandle,
+                &sample,
+                NULL,
+                osWaitForever) == osOK)
+        {
+            /* ADC and thermistor calculations */
+            sample.voltage_mv =
+                    ADC_To_mV(sample.adc_raw);
+
+            sample.ntc_resistance_ohm =
+                    NTC_Resistance_Ohm(sample.voltage_mv);
+
+            sample.temperature_c =
+                    NTC_Temperature_C(
+                            sample.ntc_resistance_ohm
+                    );
+
+            /* MPU6050 calculations */
+            if (sample.mpu_ok)
+            {
+                sample.accel_x_g =
+                        Accel_Raw_To_g(sample.accel_x_raw);
+
+                sample.accel_y_g =
+                        Accel_Raw_To_g(sample.accel_y_raw);
+
+                sample.accel_z_g =
+                        Accel_Raw_To_g(sample.accel_z_raw);
+
+                sample.vibration_metric =
+                        Calculate_Vibration_Metric(
+                                sample.accel_x_g,
+                                sample.accel_y_g,
+                                sample.accel_z_g
+                        );
+            }
+            else
+            {
+                sample.accel_x_g = 0.0f;
+                sample.accel_y_g = 0.0f;
+                sample.accel_z_g = 0.0f;
+                sample.vibration_metric = 0.0f;
+            }
+
+            /* Protect the shared result */
+            if (osMutexAcquire(
+                    sensorDataMutexHandle,
+                    osWaitForever) == osOK)
+            {
+                latestSensorData = sample;
+                latestSensorDataValid = 1;
+
+                osMutexRelease(sensorDataMutexHandle);
+            }
+        }
+    }
+}
+
+/* USER CODE BEGIN Header_StartCommsTask */
+/**
+* @brief Function implementing the CommsTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartCommsTask */
+void StartCommsTask(void *argument)
+{
+    char message[250];
+    SensorData_t localData;
+    uint8_t dataValid;
+
+    uint32_t nextWakeTime = osKernelGetTickCount();
+
+    for (;;)
+    {
+        dataValid = 0;
+
+        if (osMutexAcquire(
+                sensorDataMutexHandle,
+                100) == osOK)
+        {
+            localData = latestSensorData;
+            dataValid = latestSensorDataValid;
+
+            osMutexRelease(sensorDataMutexHandle);
+        }
+
+        if (dataValid)
+        {
+            snprintf(
+                message,
+                sizeof(message),
+
+                "[DATA] Tick:%lu | ADC:%u | V:%lu mV | "
+                "Temp:%.2f C | "
+                "A:(%.3f, %.3f, %.3f) g | "
+                "Vibration:%.4f | MPU:%s\r\n",
+
+                (unsigned long)localData.timestamp_ms,
+                (unsigned int)localData.adc_raw,
+                (unsigned long)localData.voltage_mv,
+                localData.temperature_c,
+                localData.accel_x_g,
+                localData.accel_y_g,
+                localData.accel_z_g,
+                localData.vibration_metric,
+                localData.mpu_ok ? "OK" : "ERROR"
+            );
+
+            _print(message);
+        }
+        else
+        {
+            _print("[RTOS] Waiting for first sensor sample...\r\n");
+        }
+
+        nextWakeTime += 1000;
+        osDelayUntil(nextWakeTime);
+    }
+}
+
+/**
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM6 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM6)
+  {
+    HAL_IncTick();
+  }
+  /* USER CODE BEGIN Callback 1 */
+
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.
